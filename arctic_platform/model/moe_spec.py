@@ -169,6 +169,7 @@ def ds_worker_moe_model_spec(model_name: str, ds_worker_config: dict) -> ModelSp
     moe = model_options.get("moe") or {}
     moe_keys = {
         "comm_backend": "ep_comm_backend",
+        "native_ep_precision": "native_ep_precision",
         "comm_sms": "deepep_num_sms",
         "comm_token_chunk": "deepep_token_chunk_size",
         "grouped_mm": "moe_use_grouped_mm",

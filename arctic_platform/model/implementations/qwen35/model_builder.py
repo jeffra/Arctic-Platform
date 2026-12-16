@@ -353,6 +353,8 @@ def configure_moe_ep_backend(model: nn.Module, config: ModelConfig) -> None:
         if isinstance(transformer_block.mlp, MoE):
             transformer_block.mlp.set_use_sonicmoe(config.moe_use_sonicmoe)
         transformer_block.mlp.set_ep_comm_backend(backend)
+        if backend == "torch_native":
+            transformer_block.mlp.native_ep_precision = config.native_ep_precision
         transformer_block.mlp.set_deepep_token_chunk_size(config.deepep_token_chunk_size)
 
 

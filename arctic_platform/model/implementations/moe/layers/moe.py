@@ -6,6 +6,7 @@
 
 from dataclasses import dataclass
 from dataclasses import replace
+from functools import partial
 from typing import Literal
 from typing import cast
 
@@ -16,6 +17,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..config import DISPATCH_EP_BACKENDS
 from ..config import EPCommBackend
+from ..config import NativeEPPrecision
 from ..distributed.combine_replay import CombineReplay
 from ..distributed.ep_backend import get_ep_comm_module
 from ..distributed.ep_backend import uses_dispatch_ep
@@ -864,6 +866,7 @@ class MoE(nn.Module):
             raise ValueError("fp32_routed_weighting weights BF16 experts; FP8 experts weight their BF16 output")
         self.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.experts.fp32_routed_weighting = moe_args.fp32_routed_weighting
+        self.native_ep_precision: NativeEPPrecision = "fp32"
         self.deepep_token_chunk_size: int | None = None
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
@@ -938,6 +941,8 @@ class MoE(nn.Module):
         ep_comm = get_ep_comm_module(self.ep_comm_backend)
         combine_tokens = ep_comm.combine_tokens
         dispatch_tokens_async = ep_comm.dispatch_tokens_async
+        if self.ep_comm_backend == "torch_native":
+            dispatch_tokens_async = partial(dispatch_tokens_async, precision=self.native_ep_precision)
         finalize_dispatch_tokens = ep_comm.finalize_dispatch_tokens
         sync_combine = ep_comm.sync_combine
         from ..distributed.expert_parallel import get_ep_group
@@ -1405,6 +1410,7 @@ class LatentMoE(nn.Module):
         self.experts.set_ep_comm_backend(self.ep_comm_backend)
         self.reorderer = TokenReorderer(num_experts=num_experts, top_k=top_k)
         self.shared_expert = BCNonGatedFeedForward(dim=dim, hidden_dim=shared_expert_intermediate_size)
+        self.native_ep_precision: NativeEPPrecision = "fp32"
         self.deepep_token_chunk_size: int | None = None
 
         if latent_dim is not None:
@@ -1475,6 +1481,8 @@ class LatentMoE(nn.Module):
         ep_comm = get_ep_comm_module(self.ep_comm_backend)
         combine_tokens = ep_comm.combine_tokens
         dispatch_tokens_async = ep_comm.dispatch_tokens_async
+        if self.ep_comm_backend == "torch_native":
+            dispatch_tokens_async = partial(dispatch_tokens_async, precision=self.native_ep_precision)
         finalize_dispatch_tokens = ep_comm.finalize_dispatch_tokens
         sync_combine = ep_comm.sync_combine
         from ..distributed.expert_parallel import get_ep_group

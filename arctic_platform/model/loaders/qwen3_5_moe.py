@@ -26,7 +26,7 @@ from typing_extensions import Self
 
 from arctic_platform.model.config import ActivationCheckpointConfig
 from arctic_platform.model.config import ModelSpec
-from arctic_platform.model.implementations.moe.config import EPCommBackend
+from arctic_platform.model.implementations.moe.config import EPCommBackend, NativeEPPrecision
 from arctic_platform.model.implementations.moe.config_validation import validate_lm_head_fused_ce_config
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
@@ -54,6 +54,9 @@ class Qwen3_5MoeOptions(BaseModel):
     seq_len: int = Field(4096, gt=0, description="Training sequence length.")
     trust_remote_code: bool = False
     ep_comm_backend: EPCommBackend = Field("deepep", description="Expert-parallel comm backend.")
+    native_ep_precision: NativeEPPrecision = Field(
+        "fp32", description="torch_native activation transport. Mixed preserves FP32 partial reductions."
+    )
     deepep_num_sms: int = Field(20, gt=0, multiple_of=2)
     reduce_dtype: Literal["bfloat16", "float32"] = Field("float32", description="Gradient reduction dtype.")
     moe_use_grouped_mm: bool = Field(True, description="Use grouped matmul for experts.")
@@ -86,6 +89,12 @@ class Qwen3_5MoeOptions(BaseModel):
     ac_config: ActivationCheckpointConfig | None = Field(None, description="Activation checkpointing config.")
     row_invariant_projections: bool = Field(False, description="Pad short linear calls to a workspace-derived height.")
     debug: DebugModelOptions | None = Field(None, description="Test-only tiny-model overrides.")
+
+    @model_validator(mode="after")
+    def _check_native_ep_precision(self) -> Self:
+        if self.native_ep_precision != "fp32" and self.ep_comm_backend != "torch_native":
+            raise ValueError("native_ep_precision requires ep_comm_backend='torch_native'")
+        return self
 
     @model_validator(mode="after")
     def _check_lm_head(self) -> Self:

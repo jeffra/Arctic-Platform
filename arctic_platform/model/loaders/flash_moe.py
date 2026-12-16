@@ -24,10 +24,13 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import Field
+from pydantic import model_validator
+from typing_extensions import Self
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
+from arctic_platform.model.implementations.moe.config import NativeEPPrecision
 from arctic_platform.model.implementations.qwen38 import QWEN38_ATTN_BACKEND
 from arctic_platform.model.implementations.qwen38 import QWEN38_NUM_EXPERTS
 from arctic_platform.model.loader import LoadedModel
@@ -64,6 +67,7 @@ class Glm5NextOptions(FlashMoeOptions):
     """Validated ``loader_options`` for GLM-5.3-Flash."""
 
     ep_comm_backend: Literal["deepep", "uccl", "torch_native"] = "deepep"
+    native_ep_precision: NativeEPPrecision = "fp32"
     fp32_kda: bool = Field(
         False,
         description=(
@@ -71,6 +75,12 @@ class Glm5NextOptions(FlashMoeOptions):
             "back to v's dtype. For BF16 inputs this doubles the storage for the saved q, k, v and chunk matrices."
         ),
     )
+
+    @model_validator(mode="after")
+    def _check_native_ep_precision(self) -> Self:
+        if self.native_ep_precision != "fp32" and self.ep_comm_backend != "torch_native":
+            raise ValueError("native_ep_precision requires ep_comm_backend='torch_native'")
+        return self
 
 
 class _FlashLoadOptions(Qwen3_5MoeOptions):
