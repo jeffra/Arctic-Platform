@@ -119,12 +119,17 @@ def dispatch_tokens_async(
     *,
     score_before_experts: bool = True,
     precision: NativeEPPrecision = "fp32",
+    preserve_routes: bool = False,
 ) -> _PendingDispatchState:
     world = dist.get_world_size(group)
     if num_experts <= 0 or num_experts % world:
         raise ValueError("Expert count must be divisible by EP size")
     local_experts = num_experts // world
-    valid = (selected_experts_indices >= 0) & (top_scores != 0)
+    # Replay fixes IDs, but recomputed scores can cross the underflow boundary.
+    # Use IDs alone for the split sizes and expert counts in that case.
+    valid = selected_experts_indices >= 0
+    if not preserve_routes:
+        valid = valid & (top_scores != 0)
     destinations = selected_experts_indices.clamp(0, num_experts) // local_experts
     destinations = destinations.masked_fill(~valid, 0)
     # Sorting (owner, token) keys gives one row per destination in split order.
