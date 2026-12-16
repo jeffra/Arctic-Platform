@@ -59,6 +59,13 @@ def _worker(rank, rendezvous):
                     actual = _run("torch_native", *args)
                     assert actual[2] is not None and actual[3] is not None
                     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        _check_empty_source(rank, 288, None)
+        _check_empty_source(rank, 256, 2)
+        bad_ids = ids.clone()
+        if rank == 1:
+            bad_ids[0, 0] = 288
+        with pytest.raises(ValueError, match="EP rank 1"):
+            get_ep_comm_module("torch_native").dispatch_tokens_async(x, bad_ids, scores, 288, dist.group.WORLD)
     finally:
         dist.destroy_process_group()
 
@@ -93,3 +100,53 @@ def test_torch_native_single_owner(monkeypatch):
     expected = (x[:, None, :] * weights[ids, None] * scores.masked_fill(~valid, 0)[..., None]).sum(1)
     expected.square().sum().backward()
     torch.testing.assert_close((y, dx, ds, dw), (expected, x.grad, scores.grad, weights.grad))
+
+
+def test_native_ep_loader_selection():
+    from arctic_platform.model.loaders.flash_moe import Glm5NextOptions
+    from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
+
+    for schema in (Glm5NextOptions, Qwen3_5MoeOptions):
+        assert schema().ep_comm_backend == "deepep"
+        assert schema(ep_comm_backend="torch_native").ep_comm_backend == "torch_native"
+
+
+def _check_empty_source(rank, num_experts, chunk_size):
+    """Rank 1 has no local tokens but must compute its share of rank 0's top-8 routes."""
+    from arctic_platform.model.implementations.moe.layers.moe import MoE
+    from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
+
+    glm = num_experts == 288
+    args = MoEArgs(
+        num_experts=num_experts,
+        num_shared_experts=int(glm),
+        score_func="sigmoid" if glm else "softmax",
+        route_norm=True,
+        route_scale=2.5 if glm else 1.0,
+        score_before_experts=False,
+        fp32_router_logits=glm,
+        top_k=8,
+        use_grouped_mm=False,
+    )
+    model = MoE(args, dim=8, hidden_dim=4).bfloat16()
+    model.set_ep_comm_backend("torch_native")
+    model.set_deepep_token_chunk_size(chunk_size)
+    model.experts._ep_group = dist.group.WORLD
+    for name, param in list(model.experts.named_parameters()):
+        setattr(model.experts, name, torch.nn.Parameter(param.detach().chunk(2)[rank].clone()))
+    with torch.no_grad():
+        for param in model.parameters():
+            param.fill_(0.125)
+
+    x = torch.ones((0 if rank else 3, 8), dtype=torch.bfloat16, requires_grad=True)
+    # Prescribe routes on both owners, as in router replay. CPU histc lacks Long support.
+    ids = torch.tensor([0, 1, 2, 3, 4, 5, num_experts - 2, num_experts - 1]).expand(len(x), -1)
+    logits = model.router.gate_logits(x).float()
+    probs = logits.sigmoid() if glm else logits.softmax(dim=1)
+    selected = probs.gather(1, ids)
+    scores = selected / selected.sum(1, keepdim=True) * args.route_scale
+    y = model._run_deepep_routed_experts(x, ids, scores)
+    assert y.shape == x.shape
+    y.float().sum().backward()
+    assert x.grad is not None and x.grad.shape == x.shape
+    assert model.experts.w2.grad.abs().sum() > 0

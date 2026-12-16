@@ -94,7 +94,7 @@ def dispatch_tokens_async(
         raise ValueError("Expert count must be divisible by EP size")
     local_experts = num_experts // world
     valid = (selected_experts_indices >= 0) & (top_scores != 0)
-    destinations = selected_experts_indices.clamp_min(0) // local_experts
+    destinations = selected_experts_indices.clamp(0, num_experts) // local_experts
     destinations = destinations.masked_fill(~valid, 0)
     # Sorting (owner, token) keys gives one row per destination in split order.
     # Use a nonzero stride even when this rank has no input rows.
@@ -103,9 +103,16 @@ def dispatch_tokens_async(
     keys = (destinations.long() * stride + token_ids[:, None])[valid].unique(sorted=True)
     ranks, tokens = keys // stride, keys % stride
     counts = torch.bincount(ranks, minlength=world)
+    # bincount's minlength is only a lower bound. A bad replay ID on one
+    # source must not change the collective shape or strand the other ranks.
+    if counts.numel() != world:
+        counts = counts.new_full((world,), -1)
     received_counts = torch.empty_like(counts)
     dist.all_to_all_single(received_counts, counts, group=group)
-    plan = _Exchange(counts.tolist(), received_counts.tolist(), group)
+    recv = received_counts.tolist()
+    if -1 in recv:
+        raise ValueError(f"EP rank {recv.index(-1)} routed to an expert outside [0, {num_experts})")
+    plan = _Exchange(counts.tolist(), recv, group)
     belongs = valid[tokens] & (destinations[tokens] == ranks[:, None])
     indices = (selected_experts_indices[tokens] % local_experts).masked_fill(~belongs, -1)
     scores = top_scores.float()[tokens].masked_fill(~belongs, 0)
@@ -151,7 +158,7 @@ def combine_tokens(hidden_states: torch.Tensor, state: _DispatchState, replay=No
     # Round only after the cross-owner fold.
     received = sum_rows_by_token(hidden_states.float(), state.permuted_indices, state.num_recv_tokens)
     pending = state.pending
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and state.num_recv_tokens == 0:
         # Keep both backward exchanges live even for a detached empty expert output.
         received = received + pending.hidden_states[:0].sum()
     returned = _AllToAll.apply(received, pending.plan.reverse())
