@@ -13,14 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Distributed FP32 transport parity with Arctic's nccl dispatcher on CPU."""
+"""CPU transport parity, router replay and checkpoint tests for native EP."""
 
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.model.implementations.moe.distributed.ep_backend import get_ep_comm_module
 from arctic_platform.model.implementations.moe.distributed.ep_backend import uses_dispatch_ep
@@ -141,8 +143,7 @@ def test_native_ep_loader_selection():
         assert schema(ep_comm_backend="torch_native").ep_comm_backend == "torch_native"
 
 
-def _check_empty_source(rank, num_experts, chunk_size, precision):
-    """Rank 1 has no local tokens but must compute its share of rank 0's top-8 routes."""
+def _make_moe(num_experts, rank=None):
     from arctic_platform.model.implementations.moe.layers.moe import MoE
     from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 
@@ -160,23 +161,30 @@ def _check_empty_source(rank, num_experts, chunk_size, precision):
     )
     model = MoE(args, dim=8, hidden_dim=4).bfloat16()
     model.set_ep_comm_backend("torch_native")
-    model.native_ep_precision = precision
-    model.set_deepep_token_chunk_size(chunk_size)
     model.experts._ep_group = dist.group.WORLD
-    for name, param in list(model.experts.named_parameters()):
-        setattr(model.experts, name, torch.nn.Parameter(param.detach().chunk(2)[rank].clone()))
+    if rank is not None:
+        for name, param in list(model.experts.named_parameters()):
+            setattr(model.experts, name, torch.nn.Parameter(param.detach().chunk(2)[rank].clone()))
     with torch.no_grad():
         for param in model.parameters():
             param.fill_(0.125)
+        # Distinct gate scores and expert outputs make wrong IDs and missing gate gradients observable.
+        model.router.gate.weight[-8:, 0] += torch.arange(1, 9) / 8
+        model.experts.w2[::2].mul_(2)
+    return model
+
+
+def _check_empty_source(rank, num_experts, chunk_size, precision):
+    """Rank 1 has no local tokens but must compute its share of rank 0's top-8 routes."""
+    model = _make_moe(num_experts, rank)
+    model.native_ep_precision = precision
+    model.set_deepep_token_chunk_size(chunk_size)
 
     x = torch.ones((0 if rank else 3, 8), dtype=torch.bfloat16, requires_grad=True)
-    # Prescribe routes on both owners, as in router replay. CPU histc lacks Long support.
+    # Prescribe routes on both owners, including on the final uneven chunk.
     ids = torch.tensor([0, 1, 2, 3, 4, 5, num_experts - 2, num_experts - 1]).expand(len(x), -1)
-    logits = model.router.gate_logits(x).float()
-    probs = logits.sigmoid() if glm else logits.softmax(dim=1)
-    selected = probs.gather(1, ids)
-    scores = selected / selected.sum(1, keepdim=True) * args.route_scale
-    y = model._run_deepep_routed_experts(x, ids, scores)
+    with patch.object(torch, "histc", _cpu_histc):
+        y = model(x.unsqueeze(0), routed_experts=ids.unsqueeze(0)).squeeze(0)
     assert y.shape == x.shape
     y.float().sum().backward()
     assert x.grad is not None and x.grad.shape == x.shape
@@ -252,3 +260,111 @@ def test_worker_native_precision(monkeypatch, family, attention):
     config["prime_rl"] = {"native_ep_precision": "fp32"}
     with pytest.raises(ValueError, match="conflicting model_options"):
         moe_spec.ds_worker_moe_model_spec("local", config)
+
+
+def _cpu_histc(ids, *args, **kwargs):
+    # Torch's CPU histogram lacks Long support. Only cast the usage counters, never the routing IDs.
+    return ids.float().histc(*args, **kwargs)
+
+
+def _check_router_replay(rank, num_experts, mode, precision):
+    from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
+    from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
+
+    model = _make_moe(num_experts, rank)
+    if num_experts == 256:
+        model.set_deepep_token_chunk_size(2)
+    x = torch.ones(1, 3 - rank, 8, dtype=torch.bfloat16)
+    x[0, :, 1] = torch.arange(x.size(1)) + 3 * rank
+    x.requires_grad_()
+    captured = torch.tensor([0, 1, 2, 3, 4, 5, 6, num_experts - 1]).expand(1, x.size(1), -1).clone()
+    fresh = torch.arange(num_experts - 1, num_experts - 9, -1)
+    expected = captured.clone()
+    if mode == "partial":
+        captured[:, -1] = ROUTER_REPLAY_FRESH
+        expected[:, -1] = fresh
+    elif mode == "self":
+        # All fresh tokens choose the last eight experts, leaving owner 0 idle.
+        captured = None
+        expected[:] = fresh
+
+    # Eager reference uses fully resolved IDs and the existing dispatcher.
+    model.set_ep_comm_backend("nccl")
+    reference = model(x, routed_experts=expected)
+    reference.float().square().sum().backward()
+    grads = {name: param.grad for name, param in model.named_parameters()}
+    dx = x.grad
+    assert grads["router.gate.weight"].abs().sum() > 0
+    model.zero_grad(set_to_none=True)
+    x.grad = None
+
+    model.set_ep_comm_backend("torch_native")
+    model.native_ep_precision = precision
+    if mode != "captured":
+        assert install_self_router_replay(model) == 1
+    if mode == "partial":
+        model.router.enable_fresh_replay_routing()
+    seen = []
+    model.router.register_forward_hook(lambda module, args, out: seen.append(out[1].detach().clone()))
+    result = checkpoint(model, x, captured, use_reentrant=False, early_stop=False)
+    # Bias affects selection only. A fresh top-k during recompute would now pick different experts.
+    model.expert_bias[:8].fill_(10)
+    result.float().square().sum().backward()
+    assert len(seen) == 2
+    for ids in seen:
+        torch.testing.assert_close(ids, expected.flatten(0, 1))
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, dx, rtol=0, atol=0)
+    torch.testing.assert_close({name: p.grad for name, p in model.named_parameters()}, grads, rtol=0, atol=0)
+
+
+def _replay_worker(rank, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        with patch.object(torch, "histc", _cpu_histc):
+            for num_experts in (288, 256):
+                for mode in ("captured", "partial", "self"):
+                    for precision in ("fp32", "mixed"):
+                        _check_router_replay(rank, num_experts, mode, precision)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_native_ep_router_replay(tmp_path):
+    mp.spawn(_replay_worker, args=((tmp_path / "store").as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize("num_experts", [288, 256])
+@pytest.mark.parametrize("precision", ["fp32", "mixed"])
+@pytest.mark.parametrize("self_replay", [False, True])
+def test_replay_keeps_zero_weight_routes(monkeypatch, num_experts, precision, self_replay):
+    """A replayed expert score crosses the FP32 underflow boundary on checkpoint recompute."""
+    from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(dist, "all_to_all_single", lambda output, rows, *args, **kwargs: output.copy_(rows))
+    monkeypatch.setattr(torch, "histc", _cpu_histc)
+    model = _make_moe(num_experts)
+    model.native_ep_precision = precision
+    x = torch.ones(1, 1, 8, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.arange(8).view(1, 1, 8)
+    if self_replay:
+        assert install_self_router_replay(model) == 1
+        # Select expert 0 first even though its unbiased gate probability underflows.
+        model.expert_bias[0] = 10
+        ids = None
+    scores, counts = [], []
+    model.router.register_forward_hook(lambda module, args, out: scores.append(out[0][0, 0].item()))
+    model.experts.register_forward_pre_hook(lambda module, args: counts.append(args[1].sum().item()))
+    offset = torch.zeros(num_experts)
+    gate_logits = model.router.gate_logits
+    monkeypatch.setattr(model.router, "gate_logits", lambda hidden: gate_logits(hidden).float() + offset)
+    offset[0] = -120
+    result = checkpoint(model, x, ids, use_reentrant=False, early_stop=False)
+    offset[0] = -80
+    result.float().sum().backward()
+    assert scores[0] == 0 < scores[1]
+    assert counts == [8, 8]
+    assert torch.isfinite(x.grad).all()

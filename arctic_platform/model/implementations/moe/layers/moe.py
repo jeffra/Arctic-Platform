@@ -937,12 +937,16 @@ class MoE(nn.Module):
         x: torch.Tensor,
         selected_experts_indices: torch.Tensor,
         top_scores: torch.Tensor,
+        *,
+        router_replay: bool = False,
     ) -> torch.Tensor:
         ep_comm = get_ep_comm_module(self.ep_comm_backend)
         combine_tokens = ep_comm.combine_tokens
         dispatch_tokens_async = ep_comm.dispatch_tokens_async
         if self.ep_comm_backend == "torch_native":
-            dispatch_tokens_async = partial(dispatch_tokens_async, precision=self.native_ep_precision)
+            dispatch_tokens_async = partial(
+                dispatch_tokens_async, precision=self.native_ep_precision, preserve_routes=router_replay
+            )
         finalize_dispatch_tokens = ep_comm.finalize_dispatch_tokens
         sync_combine = ep_comm.sync_combine
         from ..distributed.expert_parallel import get_ep_group
@@ -1128,7 +1132,13 @@ class MoE(nn.Module):
             self.tokens_per_expert.add_(num_tokens_per_expert)
 
         if uses_dispatch_ep(self.ep_comm_backend):
-            routed_output = self._run_deepep_routed_experts(x, selected_experts_indices, top_scores)
+            # Self-replay captures the forward inside the router, without a caller-supplied route tensor.
+            routed_output = self._run_deepep_routed_experts(
+                x,
+                selected_experts_indices,
+                top_scores,
+                router_replay=routed_experts is not None or getattr(self.router, "_self_replay_wrapped", False),
+            )
             return routed_output.reshape(bs, slen, dim)
 
         # top_scores and token_indices_experts_sorted shape (bs*slen*top_k,)
