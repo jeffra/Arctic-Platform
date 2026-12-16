@@ -263,6 +263,7 @@ def _build_model_config(
         attn=attn_implementation,
         ep=ep_size,
         ep_comm_backend=options.ep_comm_backend,
+        native_ep_precision=options.native_ep_precision,
         deepep_num_sms=options.deepep_num_sms,
         deepep_token_chunk_size=options.deepep_token_chunk_size,
         dp_replicate=dp_replicate,

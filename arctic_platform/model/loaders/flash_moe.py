@@ -21,11 +21,14 @@ Hugging Face iterator.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
+from arctic_platform.model.implementations.moe.config import NativeEPPrecision
 from arctic_platform.model.implementations.qwen38 import QWEN38_ATTN_BACKEND
 from arctic_platform.model.implementations.qwen38 import QWEN38_NUM_EXPERTS
 from arctic_platform.model.loader import LoadedModel
@@ -61,6 +64,8 @@ class FlashMoeOptions(GenericMoeOptions):
 class Glm5NextOptions(FlashMoeOptions):
     """Validated ``loader_options`` for GLM-5.3-Flash."""
 
+    ep_comm_backend: Literal["deepep", "uccl", "torch_native"] = "deepep"
+    native_ep_precision: NativeEPPrecision = "fp32"
     fp32_kda: bool = Field(
         False,
         description=(

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from arctic_platform.model.config import ActivationCheckpointConfig
-from arctic_platform.model.implementations.moe.config import DISPATCH_EP_BACKENDS, EPCommBackend
+from arctic_platform.model.implementations.moe.config import DISPATCH_EP_BACKENDS, EPCommBackend, NativeEPPrecision
 
 
 @dataclass
@@ -46,6 +46,7 @@ class ModelConfig:
     dp_replicate: int = 1
     ep: int = 1
     ep_comm_backend: EPCommBackend = "deepep"
+    native_ep_precision: NativeEPPrecision = "fp32"
     deepep_num_sms: int = 20
     deepep_token_chunk_size: int | None = None
     cp: int = 1

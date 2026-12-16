@@ -26,10 +26,12 @@ from arctic_platform.model.implementations.moe.distributed.ep_backend import get
 from arctic_platform.model.implementations.moe.distributed.ep_backend import uses_dispatch_ep
 
 
-def _run(backend, x, ids, scores, weights, before):
+def _run(backend, x, ids, scores, weights, before, **kwargs):
     ep = get_ep_comm_module(backend)
     x, scores, weights = (v.clone().requires_grad_() for v in (x, scores, weights))
-    pending = ep.dispatch_tokens_async(x, ids, scores, 288, dist.group.WORLD, score_before_experts=before)
+    pending = ep.dispatch_tokens_async(
+        x, ids, scores, 288, dist.group.WORLD, score_before_experts=before, **kwargs
+    )
     assert pending.hidden_states.dtype == pending.scores.dtype == torch.float32
     rows, counts, state = ep.finalize_dispatch_tokens(pending)
     assert rows.dtype == x.dtype
@@ -59,6 +61,13 @@ def _worker(rank, rendezvous):
                     actual = _run("torch_native", *args)
                     assert actual[2] is not None and actual[3] is not None
                     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    mixed = _run("torch_native", *args, precision="mixed")
+                    torch.testing.assert_close(mixed, reference, rtol=0, atol=0)
+                    reduced = _run("torch_native", *args, precision="bf16")
+                    torch.testing.assert_close(reduced[1], reference[1])
+                    for value in reduced:
+                        if value is not None:
+                            assert torch.isfinite(value).all()
     finally:
         dist.destroy_process_group()
 
@@ -93,3 +102,42 @@ def test_torch_native_single_owner(monkeypatch):
     expected = (x[:, None, :] * weights[ids, None] * scores.masked_fill(~valid, 0)[..., None]).sum(1)
     expected.square().sum().backward()
     torch.testing.assert_close((y, dx, ds, dw), (expected, x.grad, scores.grad, weights.grad))
+
+
+@pytest.mark.parametrize("precision", ["fp32", "mixed", "bf16"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_native_ep_precision(monkeypatch, precision, dtype):
+    fp, bf = torch.float32, torch.bfloat16
+    wire = []
+
+    def loopback(output, rows, *args, **kwargs):
+        if rows.is_floating_point():
+            wire.append((rows.size(1), rows.dtype))
+        output.copy_(rows)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(dist, "all_to_all_single", loopback)
+    x = torch.tensor([[1.23456, 3.125, -0.9]], dtype=dtype)
+    scores = torch.tensor([[0.33325, 0.66675]])
+    args = (x, torch.tensor([[1, 2]]), scores, torch.linspace(-1, 1, 288, dtype=dtype), False)
+    result = _run("torch_native", *args, precision=precision)
+    if dtype == fp or precision == "fp32":
+        assert wire == [(5, fp), (3, fp), (3, fp), (5, fp)]
+    else:
+        # Dispatch, scores, combine, combine backward, dispatch backward, score gradients.
+        partial = fp if precision == "mixed" else bf
+        assert wire == [(3, bf), (2, fp), (3, partial), (3, bf), (3, partial), (2, fp)]
+    if precision != "bf16" or dtype == fp:
+        torch.testing.assert_close(result, _run("torch_native", *args), rtol=0, atol=0)
+
+
+def test_glm_native_precision_options():
+    from arctic_platform.model.loaders.flash_moe import Glm5NextOptions, _FlashLoadOptions
+
+    assert Glm5NextOptions().ep_comm_backend == "deepep"
+    for precision in ("fp32", "mixed", "bf16"):
+        options = Glm5NextOptions(ep_comm_backend="torch_native", native_ep_precision=precision)
+        loaded = _FlashLoadOptions.model_validate(options.model_dump())
+        assert loaded.native_ep_precision == precision
+    with pytest.raises(ValueError, match="native_ep_precision"):
+        _FlashLoadOptions.model_validate({"ep_comm_backend": "uccl", "native_ep_precision": "mixed"})
