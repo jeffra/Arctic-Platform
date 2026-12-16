@@ -72,6 +72,7 @@ class _Dispatch(torch.autograd.Function):
 
 class _AllToAll(torch.autograd.Function):
     """FP32 packed dispatch or return of owner sums to the token source."""
+
     @staticmethod
     def forward(ctx: Any, rows: torch.Tensor, plan: _Exchange) -> torch.Tensor:
         ctx.reverse = plan.reverse()
@@ -119,16 +120,12 @@ def dispatch_tokens_async(
     score_before_experts: bool = True,
     precision: NativeEPPrecision = "fp32",
 ) -> _PendingDispatchState:
-    if precision not in ("fp32", "mixed", "bf16"):
-        raise ValueError(f"Unknown native EP precision {precision!r}")
-    if hidden_states.dtype != torch.bfloat16:
-        precision = "fp32"
     world = dist.get_world_size(group)
     if num_experts <= 0 or num_experts % world:
         raise ValueError("Expert count must be divisible by EP size")
     local_experts = num_experts // world
     valid = (selected_experts_indices >= 0) & (top_scores != 0)
-    destinations = selected_experts_indices.clamp_min(0) // local_experts
+    destinations = selected_experts_indices.clamp(0, num_experts) // local_experts
     destinations = destinations.masked_fill(~valid, 0)
     # Sorting (owner, token) keys gives one row per destination in split order.
     # Use a nonzero stride even when this rank has no input rows.
@@ -137,9 +134,27 @@ def dispatch_tokens_async(
     keys = (destinations.long() * stride + token_ids[:, None])[valid].unique(sorted=True)
     ranks, tokens = keys // stride, keys % stride
     counts = torch.bincount(ranks, minlength=world)
-    received_counts = torch.empty_like(counts)
-    dist.all_to_all_single(received_counts, counts, group=group)
-    plan = _Exchange(counts.tolist(), received_counts.tolist(), group, precision)
+    # bincount's minlength is only a lower bound. A bad replay ID on one
+    # source must not change the collective shape or strand the other ranks.
+    if counts.numel() != world:
+        counts = counts.new_full((world,), -1)
+    # Advertise the protocol in the existing split exchange. Choosing locally
+    # can pair one packed FP32 send with two separate mixed-precision receives.
+    policy = {"fp32": 0, "mixed": 1, "bf16": 2}.get(precision, -1)
+    meta = torch.stack(
+        (counts, torch.full_like(counts, policy), torch.full_like(counts, int(hidden_states.dtype == torch.bfloat16))),
+        dim=1,
+    )
+    received = torch.empty_like(meta)
+    dist.all_to_all_single(received, meta, group=group)
+    recv, policies, bf16_inputs = received.T.tolist()
+    if -1 in recv:
+        raise ValueError(f"EP rank {recv.index(-1)} routed to an expert outside [0, {num_experts})")
+    if policy < 0 or any(peer != policy for peer in policies):
+        raise ValueError(f"Invalid or inconsistent native EP precision across ranks: {policies}")
+    if not all(bf16_inputs):
+        precision = "fp32"
+    plan = _Exchange(counts.tolist(), recv, group, precision)
     belongs = valid[tokens] & (destinations[tokens] == ranks[:, None])
     indices = (selected_experts_indices[tokens] % local_experts).masked_fill(~belongs, -1)
     scores = top_scores.float()[tokens].masked_fill(~belongs, 0)
@@ -188,14 +203,15 @@ def combine_tokens(hidden_states: torch.Tensor, state: _DispatchState, replay=No
     # Accumulate locally in FP32 regardless of wire precision.
     received = sum_rows_by_token(hidden_states.float(), state.permuted_indices, state.num_recv_tokens)
     pending = state.pending
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and state.num_recv_tokens == 0:
         # Keep both backward exchanges live even for a detached empty expert output.
         received = received + pending.hidden_states[:0].sum()
-    plan = pending.plan.reverse()
-    if hidden_states.dtype != torch.bfloat16:
-        plan = _Exchange(plan.send, plan.recv, plan.group, "fp32")
-    returned = _AllToAll.apply(received, plan)
-    return sum_rows_by_token(returned, pending.sent_token_ids, pending.num_input_tokens).to(hidden_states.dtype)
+    # The source owns the output. A local expert (including an empty one)
+    # can produce FP32 rows without changing the agreed protocol. In the
+    # reduced modes, cast only after summing all owner contributions.
+    returned = _AllToAll.apply(received, pending.plan.reverse())
+    dtype = hidden_states.dtype if pending.plan.precision == "fp32" else pending.hidden_dtype
+    return sum_rows_by_token(returned, pending.sent_token_ids, pending.num_input_tokens).to(dtype)
 
 
 def sync_combine() -> None:

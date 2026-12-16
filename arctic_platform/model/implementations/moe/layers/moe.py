@@ -947,13 +947,14 @@ class MoE(nn.Module):
         sync_combine = ep_comm.sync_combine
         from ..distributed.expert_parallel import get_ep_group
 
-        if x.shape[0] == 0:
+        # An empty source may still own experts needed by other ranks.
+        if x.shape[0] == 0 and self.ep_comm_backend != "torch_native":
             shared_output = self.shared_expert(x) if self.shared_expert is not None else None
             return x.new_zeros(x.shape) if shared_output is None else shared_output
 
         experts = _unwrap_experts(self.experts)
         group = get_ep_group(experts)
-        chunk_size = self.deepep_token_chunk_size or x.shape[0]
+        chunk_size = self.deepep_token_chunk_size or max(1, x.shape[0])
         # BF16 experts run on the receive buffer as delivered (kernels/sonic_experts.py) when use_sonicmoe is set,
         # called through self.experts so that PEFT merges any expert LoRA into the weights they read.
         use_sonic = (
@@ -1032,10 +1033,13 @@ class MoE(nn.Module):
             local_num_chunks = (x.shape[0] + chunk_size - 1) // chunk_size
             num_chunks_tensor = torch.tensor([local_num_chunks], device=x.device, dtype=torch.int64)
             torch.distributed.all_reduce(num_chunks_tensor, op=torch.distributed.ReduceOp.MAX, group=group)
-            num_chunks = int(num_chunks_tensor.item())
+            num_chunks = max(1, int(num_chunks_tensor.item()))
 
         chunk_bounds = [(start, min(start + chunk_size, x.shape[0])) for start in range(0, x.shape[0], chunk_size)]
-        chunk_bounds += [(0, 1)] * (num_chunks - len(chunk_bounds))
+        # Native EP accepts zero-row sends. Reuse no real token for padding,
+        # but keep the returned empty chunks in the graph for backward.
+        pad_end = 0 if self.ep_comm_backend == "torch_native" else 1
+        chunk_bounds += [(0, pad_end)] * (num_chunks - len(chunk_bounds))
         chunk_experts = _experts_per_chunk(self.experts, num_chunks)
 
         routed_outputs: list[torch.Tensor] = []
